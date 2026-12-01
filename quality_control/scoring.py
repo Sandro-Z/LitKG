@@ -3,7 +3,7 @@ import math
 from copy import deepcopy
 from .models import SCENARIOS, DIMENSIONS, digest
 
-SCORING_VERSION = 'qc-scoring/2.1.0'
+SCORING_VERSION = 'qc-scoring/2.2.0'
 HUMAN_VALUES = {'supported': 100, 'partial': 50, 'incorrect': 0}
 GOLD_WEIGHT = .5
 # dimension -> (pooled gold metric, coverage that scales its weight)

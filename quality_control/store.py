@@ -274,6 +274,9 @@ class Store:
                                                  row['review_revision'], row['round_count'], row['run_cancel_requested'], 0)
                 if latest:
                     latest = {**latest, 'report': _report_overview(latest.get('report'))}
+                    if row['run_status'] == 'running' and row['report_overview'] and latest['report']:
+                        live = json.loads(row['report_overview'])
+                        latest['report'].update({k: live[k] for k in ('progress', 'llm_concurrency') if k in live})
             elif latest:
                 latest['report'] = json.loads(row['report_overview']) if row['report_overview'] else None
             graph['latest_run'] = latest
@@ -345,6 +348,21 @@ class Store:
                         report.update(failure_code=error, complete=False)
             db.execute('UPDATE runs SET status=?,report=COALESCE(?,report), report_overview=COALESCE(?, report_overview),error=?,updated_at=? WHERE id=?',
                         (status, json.dumps(report, ensure_ascii=False) if report is not None else None, json.dumps(_report_overview(report), ensure_ascii=False) if report is not None else None, error, now(), rid))
+
+    def update_progress(self, rid, report):
+        """Publish counters only: cheap enough for every few seconds, unlike the full report (150 MB and more)."""
+        with self.connect() as db:
+            db.execute("UPDATE runs SET report_overview=? WHERE id=? AND status='running'",
+                       (json.dumps(_report_overview(report), ensure_ascii=False), rid))
+
+    def unfinished_llm_report(self, graph_id, exclude):
+        """(run id, report) of the latest LLM review if it ended early; (None, None) after a completed one."""
+        with self.connect() as db:
+            row = db.execute("SELECT id,status,report FROM runs WHERE graph_id=? AND mode='llm' AND id<>? "
+                             'AND report IS NOT NULL ORDER BY created_at DESC LIMIT 1', (graph_id, exclude)).fetchone()
+        if not row or row['status'] not in ('interrupted', 'cancelled', 'failed'):
+            return None, None
+        return row['id'], json.loads(row['report'])
 
     def run(self, rid):
         with self.connect() as db:

@@ -11,17 +11,27 @@ from .rubrics import measure
 from .scoring import SCORING_VERSION
 from .llm import LLMError
 from .adaptive import AdaptiveConcurrency, ReviewRequest, run_requests
+from .matching import Retriever, audit_ids, compact, plan, split_batches, wilson_upper
+from .resume import restore, reusable
 
 NO_GOLD_LIMITATION = '无人工金标准；候选命中率不是全图召回率或 F1'
 GOLD_LIMITATION = ('候选命中率不是全图召回率或 F1；金标准 P/R/F1 只覆盖与 BioRED / DiMB-RE 对齐的文献、'
                    '可映射的谓词和端点可对齐的 claim')
 VERDICTS = {'SUPPORTED', 'PARTIALLY_SUPPORTED', 'CONTRADICTED', 'UNSUPPORTED', 'INSUFFICIENT_EVIDENCE', 'SOURCE_CONFLICT'}
 MATCHES = {'matched', 'misrepresented', 'missing', 'ambiguous', 'out_of_scope'}
+# Deterministic failures: repeating the identical request is pointless, so the single retry names the problem.
+RETRY_HINTS = {
+    'LLM_INVALID_EVIDENCE_ID': '\n上一次响应引用了不存在的 evidence_id。只能使用本次输入原文中实际出现的编号；没有合适编号就省略该条证据。',
+    'LLM_TRUNCATED_RESPONSE': '\n上一次响应超出长度上限。只输出必要字段，每个 rationale 不超过 200 字，每条最多 3 条证据，不要重复。',
+}
+RETRIEVAL_LIMITATION = ('图谱超过全量比对上限：每个候选只与词项召回的 top-K 声明比对，missing 指召回范围内未找到；'
+                        '召回误差见 match_audit 抽样')
 
 
-def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000, *, stop_reason=None, gold_review=None):
+def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000, *, stop_reason=None, gold_review=None, prior=None):
     """Run the review.  gold_review(report) -> summary runs after the evidence stages (also when they were
-    stopped early), so calibration sees this run's verdicts; its pooled P/R enters the scores in finalize."""
+    stopped early), so calibration sees this run's verdicts; its pooled P/R enters the scores in finalize.
+    prior: report of an unfinished review of the same snapshot whose finished stages are reused if compatible."""
     corpus = review_blocks(blocks(graph))
     nodes = {n['id']: n for n in graph['nodes']}
     formal = validate(graph)
@@ -30,13 +40,17 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
                   model=getattr(client, 'model', None), assessments=[], candidates=[], matches=[],
                   noun_phrases=[], predicate_mentions=[], negations=[], identity_issues=[],
                   document_coverage=[], errors=[], ontology=formal, stages={}, dimension_assessments=[],
-                  limitations=[NO_GOLD_LIMITATION, '只审核已导入文本；图像、表格视觉和未提供附件未核验'])
+                  limitations=[NO_GOLD_LIMITATION, '只审核已导入文本；图像、表格视觉和未提供附件未核验'],
+                  matching=plan(len(graph['claims'])))
     if any(d.get("original_source_status") in {"missing", "unreadable", "too_large", "hash_mismatch"} for d in graph["documents"]):
         report["limitations"].append('部分 LitKG 原文件无法读取，相关评估使用已有分块并保留证据缺口。')
     llm = client is not None and client.enabled
     scope = graph['policy'].get('scope')
     docs_complete = bool(graph['documents']) and all(d.get('parsing_status') == 'complete' and d.get('blocks') for d in graph['documents'])
     parsed_claims = [public_claim(c, nodes) for c in graph['claims']]
+    resumed = llm and reusable(report, prior)
+    if resumed:
+        restore(report, prior, {c['id'] for c in graph['claims']})
 
     concurrency = AdaptiveConcurrency()
 
@@ -50,6 +64,9 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
         progress = report.setdefault('progress', {'requests': 0})
         progress['requests'] += 1
         progress['stage'] = request.stage
+
+    def advance(stage, done, total):
+        report.setdefault('progress', {'requests': 0}).update(stage=stage, done=done, total=total)
 
     last_rejection, rejection_streak = None, 0
 
@@ -67,36 +84,45 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
         if len(json.dumps(data, ensure_ascii=False)) > max_chars:
             report['errors'].append(dict(stage=stage, code='CONTEXT_LIMIT', note='未截断原文；该批次保留未审', **target))
             return None
-        try:
-            value = yield ReviewRequest(prompt, data, stage)
-            if not isinstance(value, dict):
-                raise LLMError('LLM_INVALID_JSON_OBJECT')
-            last_rejection, rejection_streak = None, 0
-            return value
-        except LLMError as exc:
-            # Only the transport's fixed, non-sensitive codes may leave it.
-            if _recover_truncation and str(exc) == "LLM_TRUNCATED_RESPONSE":
-                raise
-            code = str(exc)
-            if not re.fullmatch(r'LLM_[A-Z_0-9]+', code):
-                code = 'LLM_FAILURE'
-            error = dict(stage=stage, code=code, **target)
-            if exc.http_400_reason is not None:
-                error['reason'] = exc.http_400_reason
-            report['errors'].append(error)
-            failure_codes = {
-                'LLM_HTTP_400': 'LLM_REPEATED_HTTP_400',
-                'LLM_TIMEOUT': 'LLM_REPEATED_TIMEOUT',
-                'LLM_TRANSPORT_ERROR': 'LLM_REPEATED_TRANSPORT_ERROR',
-            }
-            if code in failure_codes:
-                rejection_streak = rejection_streak + 1 if last_rejection == code else 1
-                last_rejection = code
-                if rejection_streak >= 3:
-                    report['failure_code'] = failure_codes[code]
-            else:
+        retried = False
+        while True:
+            try:
+                value = yield ReviewRequest(prompt, data, stage)
+                if not isinstance(value, dict):
+                    raise LLMError('LLM_INVALID_JSON_OBJECT')
                 last_rejection, rejection_streak = None, 0
-            return None
+                return value
+            except LLMError as exc:
+                code = str(exc)
+                if _recover_truncation and code == 'LLM_TRUNCATED_RESPONSE':
+                    raise
+                if code in RETRY_HINTS and not retried and not stopped():
+                    retried, prompt = True, prompt + RETRY_HINTS[code]
+                    report['llm_targeted_retries'] = report.get('llm_targeted_retries', 0) + 1
+                    continue
+                failure = exc
+                break
+        # Only the transport's fixed, non-sensitive codes may leave it.
+        code = str(failure)
+        if not re.fullmatch(r'LLM_[A-Z_0-9]+', code):
+            code = 'LLM_FAILURE'
+        error = dict(stage=stage, code=code, **target)
+        if failure.http_400_reason is not None:
+            error['reason'] = failure.http_400_reason
+        report['errors'].append(error)
+        failure_codes = {
+            'LLM_HTTP_400': 'LLM_REPEATED_HTTP_400',
+            'LLM_TIMEOUT': 'LLM_REPEATED_TIMEOUT',
+            'LLM_TRANSPORT_ERROR': 'LLM_REPEATED_TRANSPORT_ERROR',
+        }
+        if code in failure_codes:
+            rejection_streak = rejection_streak + 1 if last_rejection == code else 1
+            last_rejection = code
+            if rejection_streak >= 3:
+                report['failure_code'] = failure_codes[code]
+        else:
+            last_rejection, rejection_streak = None, 0
+        return None
 
     def evidence(items, allowed=None, default_role='supports'):
         valid = []
@@ -140,8 +166,9 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
                     evidence=[], specialization=None, granularity=None, searched_blocks=[])
 
     # Source-only requests cannot contain graph labels, confidence or conclusions.
-    if llm:
+    if llm and not resumed:
         units = []
+        seen_units = 0
         window_size = min(12000, max(1000, max_chars // 2))
         for key, original in corpus.items():
             text = original['text']
@@ -159,6 +186,7 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
             if not text:
                 units.append((key, dict(original, window_start=0, window_end=0)))
         def extract_unit(key, block):
+            nonlocal seen_units
             units = [(key, block)]
             while units:
                 key, block = units.pop(0)
@@ -218,7 +246,11 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
                 if not ok:
                     report['errors'].append(dict(stage='extraction', code='INVALID_OR_UNREVIEWED_BLOCK', doc_id=key[0], block_id=key[1]))
                 checkpoint(report)
+            seen_units += 1
+            advance('extraction', seen_units, total_units)
+        total_units = len(units)
         run_stage(extract_unit(key, block) for key, block in units)
+        report['extraction_done'] = not stopped()
         merged = {}
         for item in report['document_coverage']:
             key = (item['doc_id'], item['block_id'])
@@ -242,7 +274,16 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
     checkpoint(report)
 
     if llm and not stopped():
+        done_claims = {a['claim_id'] for a in report['assessments']}
+        handled = len(done_claims)
+
         def review_claim(claim, public):
+            nonlocal handled
+            yield from review_one(claim, public)
+            handled += 1
+            advance('fidelity', handled, len(graph['claims']))
+
+        def review_one(claim, public):
             for claim, public in ((claim, public),):
                 if stopped():
                     break
@@ -339,100 +380,133 @@ def evaluate(graph, client=None, checkpoint=lambda report: None, max_chars=48000
                     report['errors'].append(dict(stage='fidelity', code='INVALID_ASSESSMENT', claim_id=claim['id']))
                 report['assessments'].append(assessment)
                 checkpoint(report)
-        run_stage(review_claim(claim, public) for claim, public in zip(graph['claims'], parsed_claims))
+        run_stage(review_claim(claim, public) for claim, public in zip(graph['claims'], parsed_claims)
+                  if claim['id'] not in done_claims)
 
     # Matching is a separate model invocation after source candidates are frozen.
     if llm and not stopped():
-        def match_candidate(candidate):
-            for candidate in (candidate,):
+        retrieval = report['matching']['mode'] == 'retrieval'
+        retriever = Retriever(parsed_claims) if retrieval else None
+        sent_claims = [compact(c) for c in parsed_claims] if retrieval else parsed_claims
+        sizes = [len(json.dumps(c, ensure_ascii=False)) for c in sent_claims]
+
+        def source_views_for(candidate):
+            views = {}
+            for ref in candidate['evidence'][:3]:
+                key = (ref['doc_id'], ref['block_id'])
+                block = corpus[key]
+                start = max(0, ref['start'] - 1000)
+                end = min(len(block['text']), max(ref['end'] + 1000, start + 3000))
+                views[key] = dict(block, text=block['text'][start:end], window_start=start, window_end=end)
+            return views
+
+        def compare(candidate, order, stage, views, stop_at_match):
+            """Batch verdicts and identity issues for one candidate; a failed batch is reported as None."""
+            base = dict(scope=scope, candidates=[dict(candidate, evidence=candidate['evidence'][:3])],
+                        graph_complete=False, blocks=list(views.values()))
+            batches = split_batches(base, [sent_claims[i] for i in order], [sizes[i] for i in order], max_chars)
+            verdicts, issues = [], []
+            for batch in batches:
+                complete = not retrieval and len(batches) == 1
+                response = yield from ask(stage, dict(base, claims=batch, graph_complete=complete), MATCH,
+                                          candidate_id=candidate['id'])
                 if stopped():
                     break
-                refs = candidate['evidence'][:3]
-                source_views = {}
-                for ref in refs:
-                    key = (ref['doc_id'], ref['block_id'])
-                    block = corpus[key]
-                    start = max(0, ref['start'] - 1000)
-                    end = min(len(block['text']), max(ref['end'] + 1000, start + 3000))
-                    source_views[key] = dict(block, text=block['text'][start:end], window_start=start, window_end=end)
-                base = dict(scope=scope, candidates=[dict(candidate, evidence=refs)], graph_complete=False,
-                            blocks=list(source_views.values()))
-                batches, batch = [], []
-                for claim in parsed_claims:
-                    if batch and (len(batch) >= 50 or len(json.dumps(dict(base, claims=batch + [claim]), ensure_ascii=False)) > max_chars):
-                        batches.append(batch)
-                        batch = []
-                    batch.append(claim)
-                batches.append(batch)
-                batch_matches, all_issues = [], []
-                for batch in batches:
-                    response = yield from ask('matching', dict(base, claims=batch, graph_complete=len(batches) == 1), MATCH, candidate_id=candidate['id'])
-                    if stopped():
-                        break
-                    values = response.get('matches') if response else None
-                    value = values[0] if isinstance(values, list) and len(values) == 1 and isinstance(values[0], dict) else {}
-                    batch_ids = {c['id'] for c in batch}
-                    ids = value.get('claim_ids', [])
-                    status = value.get('status')
-                    valid = (value.get('candidate_id') == candidate['id'] and status in MATCHES | {'not_found_in_batch'} and isinstance(ids, list)
-                             and all(isinstance(x, str) and x in batch_ids for x in ids))
-                    if status in {'matched', 'misrepresented'}:
-                        valid = valid and bool(ids)
-                    if status in {'missing', 'out_of_scope', 'not_found_in_batch'}:
-                        valid = valid and not ids
-                    if not valid:
-                        value = dict(candidate_id=candidate['id'], status='ambiguous', claim_ids=[], rationale='该图谱批次匹配未完成或响应无效')
-                    batch_matches.append(value)
-                    issues = response.get('identity_issues', []) if response else []
-                    if isinstance(issues, list):
-                        all_issues.extend(issues)
-                if stopped():
-                    break
-                # Missing can only be established after ALL graph batches have
-                # explicitly excluded a representation. Ambiguity stays unresolved.
-                aligned = [m for m in batch_matches if m['status'] in {'matched', 'misrepresented'}]
-                if aligned:
-                    status = 'matched' if any(m['status'] == 'matched' for m in aligned) else 'misrepresented'
-                    match = dict(candidate_id=candidate['id'], status=status,
-                                 claim_ids=list(dict.fromkeys(i for m in aligned if m['status'] == status for i in m['claim_ids'])),
-                                 rationale='；'.join(str(m.get('rationale', '')) for m in aligned)[:6000])
-                elif all(m['status'] == 'out_of_scope' for m in batch_matches):
-                    match = dict(candidate_id=candidate['id'], status='out_of_scope', claim_ids=[], rationale='候选超出抽取范围')
-                elif all(m['status'] in {'missing', 'not_found_in_batch'} for m in batch_matches):
-                    match = dict(candidate_id=candidate['id'], status='missing', claim_ids=[], rationale='已遍历全部图谱批次，未发现对应声明')
-                else:
-                    match = dict(candidate_id=candidate['id'], status='ambiguous', claim_ids=[], rationale='图谱分批匹配仍有未定项，不判定漏抽')
-                ids = match.get('claim_ids', [])
-                status = match.get('status')
-                valid = (match.get('candidate_id') == candidate['id'] and status in MATCHES and isinstance(ids, list)
-                         and all(isinstance(x, str) and x in {c['id'] for c in graph['claims']} for x in ids))
+                values = response.get('matches') if response else None
+                value = values[0] if isinstance(values, list) and len(values) == 1 and isinstance(values[0], dict) else {}
+                batch_ids = {c['id'] for c in batch}
+                ids, status = value.get('claim_ids', []), value.get('status')
+                valid = (value.get('candidate_id') == candidate['id'] and status in MATCHES | {'not_found_in_batch'}
+                         and isinstance(ids, list) and all(isinstance(x, str) and x in batch_ids for x in ids))
                 if status in {'matched', 'misrepresented'}:
                     valid = valid and bool(ids)
-                if status in {'missing', 'out_of_scope'}:
+                if status in {'missing', 'out_of_scope', 'not_found_in_batch'}:
                     valid = valid and not ids
-                if not valid:
-                    match = dict(candidate_id=candidate['id'], status='ambiguous', claim_ids=[], rationale='匹配未完成或响应无效')
-                    report['errors'].append(dict(stage='matching', code='INVALID_MATCH', candidate_id=candidate['id']))
-                else:
-                    match = dict(candidate_id=candidate['id'], status=status, claim_ids=ids,
-                                 rationale=str(match.get('rationale', ''))[:6000])
-                report['matches'].append(match)
-                for issue in all_issues:
-                    if not isinstance(issue, dict):
-                        continue
-                    refs = [r for r in evidence(issue.get('evidence'), set(source_views))
-                            if r['quote'] in source_views[(r['doc_id'], r['block_id'])]['text']]
-                    nids = issue.get('node_ids', [])
-                    if refs and issue.get('kind') in {'overmerged', 'oversplit'} and isinstance(nids, list) and nids and all(i in nodes for i in nids):
-                        value = dict(kind=issue['kind'], node_ids=nids, rationale=str(issue.get('rationale', ''))[:6000], evidence=refs, status='hypothesis')
-                        if value not in report['identity_issues']:
-                            report['identity_issues'].append(value)
+                if response is not None and not valid:
+                    report['errors'].append(dict(stage=stage, code='INVALID_MATCH', candidate_id=candidate['id']))
+                verdicts.append(value if valid else None)
+                found = response.get('identity_issues', []) if response else []
+                if isinstance(found, list):
+                    issues.extend(found)
+                if valid and status == 'matched' and stop_at_match:
+                    break
+            return verdicts, issues
+
+        def merge(verdicts):
+            """One candidate verdict from its batch verdicts.
+
+            Only batches that explicitly excluded a representation establish "missing".  A failed batch makes
+            the candidate incomplete (to be retried); genuine ambiguity stays ambiguous.
+            """
+            aligned = [m for m in verdicts if m and m['status'] in {'matched', 'misrepresented'}]
+            if aligned:
+                status = 'matched' if any(m['status'] == 'matched' for m in aligned) else 'misrepresented'
+                return dict(status=status, rationale='；'.join(str(m.get('rationale', '')) for m in aligned)[:6000],
+                            claim_ids=list(dict.fromkeys(i for m in aligned if m['status'] == status for i in m['claim_ids'])))
+            failed = sum(m is None for m in verdicts)
+            if failed or not verdicts:
+                return dict(status='incomplete', claim_ids=[], rationale=f'{failed}/{len(verdicts)} 个批次未取得有效响应')
+            if all(m['status'] == 'out_of_scope' for m in verdicts):
+                return dict(status='out_of_scope', claim_ids=[], rationale='候选超出抽取范围')
+            if all(m['status'] in {'missing', 'not_found_in_batch'} for m in verdicts):
+                return dict(status='missing', claim_ids=[], rationale='召回的声明中未发现对应表示（非全图排除）' if retrieval
+                            else '已遍历全部图谱批次，未发现对应声明')
+            return dict(status='ambiguous', claim_ids=[], rationale='图谱分批匹配仍有未定项，不判定漏抽')
+
+        def match_candidate(candidate):
+            if stopped():
+                return
+            views = source_views_for(candidate)
+            order = retriever.search(candidate, report['matching']['top_k']) if retrieval else range(len(parsed_claims))
+            if retrieval and not order:
+                match, issues = dict(status='ambiguous', claim_ids=[], rationale='词项召回没有结果，无法判定'), []
+            else:
+                verdicts, issues = yield from compare(candidate, order, 'matching', views, retrieval)
+                if stopped():
+                    return
+                match = merge(verdicts)
+            report['matches'].append(dict(candidate_id=candidate['id'], **match))
+            for issue in issues:
+                if not isinstance(issue, dict):
+                    continue
+                refs = [r for r in evidence(issue.get('evidence'), set(views))
+                        if r['quote'] in views[(r['doc_id'], r['block_id'])]['text']]
+                nids = issue.get('node_ids', [])
+                if refs and issue.get('kind') in {'overmerged', 'oversplit'} and isinstance(nids, list) and nids and all(i in nodes for i in nids):
+                    value = dict(kind=issue['kind'], node_ids=nids, rationale=str(issue.get('rationale', ''))[:6000], evidence=refs, status='hypothesis')
+                    if value not in report['identity_issues']:
+                        report['identity_issues'].append(value)
+            advance('matching', len(report['matches']), len(report['candidates']))
+            checkpoint(report)
+
+        done = {m['candidate_id'] for m in report['matches']}
+        run_stage(match_candidate(candidate) for candidate in report['candidates'] if candidate['id'] not in done)
+
+        # How often is a retrieval "missing" wrong?  Compare a fixed sample with the whole graph.
+        if retrieval and report['matching']['audit_sample'] and not stopped():
+            report['limitations'].append(RETRIEVAL_LIMITATION)
+            report.setdefault('match_audit', [])
+            audited = {a['candidate_id'] for a in report['match_audit']}
+            by_id = {c['id']: c for c in report['candidates']}
+            sample = audit_ids(report['candidate_hash'], [m['candidate_id'] for m in report['matches']
+                                                          if m['status'] == 'missing'], report['matching']['audit_sample'])
+
+            def audit(candidate):
+                verdicts, _ = yield from compare(candidate, range(len(parsed_claims)), 'match_audit',
+                                                 source_views_for(candidate), True)
+                if stopped():
+                    return
+                result = merge(verdicts)
+                report['match_audit'].append(dict(candidate_id=candidate['id'], status=result['status'],
+                                                  claim_ids=result['claim_ids'], batches=len(verdicts)))
+                advance('match_audit', len(report['match_audit']), len(sample))
                 checkpoint(report)
-        run_stage(match_candidate(candidate) for candidate in report['candidates'])
+
+            run_stage(audit(by_id[i]) for i in sample if i not in audited)
     report['stages']['fidelity'] = 'complete' if llm and len(report['assessments']) == len(graph['claims']) else 'incomplete'
     report['stages']['rubric'] = 'complete' if len(report['dimension_assessments']) == len(graph['claims']) and graph['claims'] and all(
         r.get(field) and r[field]['coverage'] == 1 for r in report['dimension_assessments'] for field in ('specialization', 'granularity')) else 'incomplete'
-    report['stages']['matching'] = 'complete' if llm and len(report['matches']) == len(report['candidates']) and not any(m['status'] == 'ambiguous' for m in report['matches']) else 'incomplete'
+    report['stages']['matching'] = 'complete' if llm and len(report['matches']) == len(report['candidates']) and not any(m['status'] in {'ambiguous', 'incomplete'} for m in report['matches']) else 'incomplete'
     stopped()
     if gold_review is not None:
         report['gold'] = gold_review(report)
@@ -532,6 +606,18 @@ def finalize(graph, report, docs_complete, scope_known):
                                    basis='declared_extraction_scope' if scope_known else 'provided_source_text_only',
                                    reason=('范围内候选命中率' if scope_known else '未声明抽取范围：仅报告已提供原文的候选覆盖暂定分，不视为全图召回率')
                                    if denominator else '没有已锚定并完成匹配的原文候选；检查独立重抽取与匹配阶段')
+    matching = report.get('matching') or {}
+    details['completeness']['matching'] = matching or None
+    if matching.get('mode') == 'retrieval':
+        audit = report.get('match_audit') or []
+        checked = [a for a in audit if a['status'] != 'incomplete']
+        wrong = sum(a['status'] == 'matched' for a in checked)
+        details['completeness']['match_audit'] = dict(
+            audited=len(checked), matched_elsewhere=wrong,
+            misrepresented_elsewhere=sum(a['status'] == 'misrepresented' for a in checked),
+            missed_rate=round(wrong / len(checked), 4) if checked else None, missed_rate_upper_95=wilson_upper(wrong, len(checked)))
+        details['completeness']['reason'] += (f"；每个候选只比对召回的 top-{matching['top_k']} 声明，missing 指召回范围内未找到"
+                                              + (f"，全图抽查 {len(checked)} 个 missing 有 {wrong} 个实为已表示" if checked else ''))
     details['coverage'] = dict(method='available_proxy_mean', evaluated=len(measures), total=4, coverage=len(measures) / 4,
                                components=dict(noun_phrases=noun_score, predicate_preservation=relation_score,
                                                negation_preservation=neg_score, relation_density=density),

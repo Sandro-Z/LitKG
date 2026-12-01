@@ -18,6 +18,9 @@ services:
       QC_LLM_MODEL: ${QC_LLM_MODEL:-}
       QC_LLM_API_KEY_FILE: ${QC_LLM_API_KEY_FILE:-}
       QC_CONTEXT_CHARS: ${QC_CONTEXT_CHARS:-48000}
+      QC_MATCH_TOP_K: ${QC_MATCH_TOP_K:-50}
+      QC_MATCH_EXHAUSTIVE_LIMIT: ${QC_MATCH_EXHAUSTIVE_LIMIT:-200}
+      QC_MATCH_AUDIT_SAMPLE: ${QC_MATCH_AUDIT_SAMPLE:-10}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

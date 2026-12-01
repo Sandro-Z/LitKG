@@ -146,6 +146,13 @@ on('#import-local', async () => {
     button.disabled = false;
   }
 });
+const stageNames={extraction:'独立重抽取',fidelity:'声明核查',rubric:'声明核查',matching:'反向匹配',match_audit:'匹配抽查'};
+function renderRunProgress(p){
+  const box=$('#run-progress');if(!box)return;
+  if(!p){box.textContent='';return;}
+  const known=Number.isFinite(p.done)&&p.total>0;
+  box.textContent=`当前阶段：${stageNames[p.stage]||p.stage}${known?` ${p.done} / ${p.total}（${(100*p.done/p.total).toFixed(1)}%）`:''} · 已发模型请求 ${p.requests}`;
+}
 async function renderAudit(){
   $('#cancel-run').disabled = true;
   const g=currentGraph('#audit-graph');if(!g){$('#audit-result').textContent='请先导入图谱。';$('#dimension-scores').innerHTML='';return;}
@@ -155,7 +162,7 @@ async function renderAudit(){
   const header = g.latest_run;
   const viewKey = JSON.stringify([g.id, header?.id, header?.updated_at, header?.cancel_requested,
                                   g.review_revision, g.round_count, auditPage.offset]);
-  if (auditViewKey === viewKey) return;
+  if (auditViewKey === viewKey) { renderRunProgress(header?.report?.progress); return; }
   const load = ++auditLoadVersion;
   const response = header ? await api('/api/graphs/' + encodeURIComponent(g.id) + '/report?offset=' + auditPage.offset) : {run: null};
   if (load !== auditLoadVersion || currentGraph('#audit-graph')?.id !== g.id) return;
@@ -179,11 +186,12 @@ async function renderAudit(){
     ' ' + (page.offset + 1) + '-' + Math.min(page.assessments, page.offset + page.size) + ' / ' + page.assessments + ' ',
     '<button type="button" data-report-offset="' + (page.offset + page.size) + '"' + (canGoForward ? '' : ' disabled') + '>' + "下一页" + '</button>'
   ].join('') : '';
-  $('#audit-result').innerHTML=run?`${badge(run.status)} ${r?.gate?badge(r.gate,r.gate==='PASS'?'':'warning'):''}<p class="muted">${r?.evaluation_status==='completed_with_gaps'?'任务已执行结束，但部分证据或评分尚未完成；具体原因见各维度。':''}</p><div class="stats"><div><span class="score">${reviewedClaims}</span><small>已审 / ${g.claim_count} 条</small></div><div><span class="score">${score(r?.machine_dimensions?.correctness??r?.dimensions?.correctness)}</span><small>机器正确性</small></div><div><span class="score">${score(r?.human?.metrics?.score)}</span><small>人工汇总分 · ${r?.human?.metrics?.reviewer_count??0} 位评审员</small></div><div><span class="score">${score(r?.dimensions?.correctness)}</span><small>融合后的正确性</small></div></div>${r?.human?`<p class="muted">人工 ${r.human.rounds} 轮 · 已判 ${r.human.metrics.decided}/${r.human.sampled_unique_claims} 个抽样claim · 有效权重 ${(r.human.effective_weight*100).toFixed(1)}% · 分歧 ${r.human.metrics.disagreements} 条。人工样本不会补齐未审原文。</p>`:''}<div>未完成 claim ${Math.max(0, g.claim_count - reviewedClaims)} / 失败 block ${failedBlocks}</div>${r?.progress ? `<div>已发模型请求 ${r.progress.requests} / ${esc(r.progress.stage)}</div>` : ''}${run.cancel_requested && ['queued', 'running'].includes(run.status) ? `<p>${esc("已请求停止，正在等待当前请求结束")}</p>` : ''}${pageButtons ? `<div>${pageButtons} <small>${esc("列表分页加载，完整报告可通过导出查看")}</small></div>` : ''}${run.error?`<p>${esc(importError(run.error))}</p>`:''}${r?.errors?.length?`<details><summary>${(page?.errors ?? errorEvents.length)} 个错误事件 / 错误</summary><pre>${esc(JSON.stringify({summary:r.failure_summary,errors:r.errors},null,2))}</pre></details>`:''}`:'<p class="muted">尚未运行评审。</p>';
+  $('#audit-result').innerHTML=run?`${badge(run.status)} ${r?.gate?badge(r.gate,r.gate==='PASS'?'':'warning'):''}<p class="muted">${r?.evaluation_status==='completed_with_gaps'?'任务已执行结束，但部分证据或评分尚未完成；具体原因见各维度。':''}</p><div class="stats"><div><span class="score">${reviewedClaims}</span><small>已审 / ${g.claim_count} 条</small></div><div><span class="score">${score(r?.machine_dimensions?.correctness??r?.dimensions?.correctness)}</span><small>机器正确性</small></div><div><span class="score">${score(r?.human?.metrics?.score)}</span><small>人工汇总分 · ${r?.human?.metrics?.reviewer_count??0} 位评审员</small></div><div><span class="score">${score(r?.dimensions?.correctness)}</span><small>融合后的正确性</small></div></div>${r?.human?`<p class="muted">人工 ${r.human.rounds} 轮 · 已判 ${r.human.metrics.decided}/${r.human.sampled_unique_claims} 个抽样claim · 有效权重 ${(r.human.effective_weight*100).toFixed(1)}% · 分歧 ${r.human.metrics.disagreements} 条。人工样本不会补齐未审原文。</p>`:''}<div>未完成 claim ${Math.max(0, g.claim_count - reviewedClaims)} / 失败 block ${failedBlocks}</div><div id="run-progress"></div>${r?.reused ? `<div>本次复用上次未完成评审：候选 ${r.reused.candidates}、判定 ${r.reused.assessments}、匹配 ${r.reused.matches}</div>` : ''}${run.cancel_requested && ['queued', 'running'].includes(run.status) ? `<p>${esc("已请求停止，正在等待当前请求结束")}</p>` : ''}${pageButtons ? `<div>${pageButtons} <small>${esc("列表分页加载，完整报告可通过导出查看")}</small></div>` : ''}${run.error?`<p>${esc(importError(run.error))}</p>`:''}${r?.errors?.length?`<details><summary>${(page?.errors ?? errorEvents.length)} 个错误事件 / 错误</summary><pre>${esc(JSON.stringify({summary:r.failure_summary,errors:r.errors},null,2))}</pre></details>`:''}`:'<p class="muted">尚未运行评审。</p>';
   $('#dimension-scores').innerHTML=Object.entries(labels).map(([k,label])=>{
     const d=r?.dimension_details?.[k],v=r?.dimensions?.[k];
     return `<div class="dimension-card"><h3>${label}</h3><div class="score">${score(v)}</div>${badge(v==null?'缺少评分依据':d?.status==='complete'?'已评分':'范围内暂定分',v==null?'warning':'')}<p>${esc(d?.reason||'运行原文LLM评审后提供该维度的分数和依据。')}</p>${d?.coverage!=null?`<small>评估覆盖 ${(100*d.coverage).toFixed(1)}% · ${d.evaluated??0}/${d.total??'—'}</small>`:''}<details><summary>计分依据</summary><pre>${esc(JSON.stringify(d||{},null,2))}</pre></details></div>`;
   }).join('');
+  renderRunProgress(['queued','running'].includes(header?.status) ? header?.report?.progress ?? r?.progress : r?.progress);
   renderGoldSummary(r);
   $('#findings').innerHTML=r?`<div class="scroll"><table><thead><tr><th>Claim / 对象</th><th>判定</th><th>领域 / 粒度</th><th>理由</th></tr></thead><tbody>${(r.assessments||[]).map(a=>`<tr><td>${esc(a.claim_id)}</td><td>${isFailedVerdict(a) ? badge("未完成评估", 'warn') : badge(verdicts[a.verdict]||a.verdict,a.verdict==='SUPPORTED'?'':'warning')}</td><td>${score(a.specialization)} / ${score(a.granularity)}</td><td class="wrap">${esc(isFailedVerdict(a) ? "未获得通过校验的判定" : a.rationale)}<details><summary>证据及量表</summary><pre>${esc(JSON.stringify({evidence:a.evidence,rubric:(r.dimension_assessments||[]).find(v=>v.claim_id===a.claim_id)},null,2))}</pre></details></td></tr>`).join('')}${(r.ontology?.findings||[]).map(f=>`<tr><td>${esc(f.target)}</td><td>${badge(f.rule,'danger')}</td><td>—</td><td class="wrap">${esc(f.message)}</td></tr>`).join('')}</tbody></table></div>`:'';
   $('#omissions').innerHTML=r?`<pre>${esc(JSON.stringify(r.proxies||{},null,2))}</pre><div class="scroll"><table><thead><tr><th>候选</th><th>匹配</th><th>理由</th></tr></thead><tbody>${(r.matches||[]).map(m=>{const c=r.candidates.find(c=>c.id===m.candidate_id);return `<tr><td class="wrap">${esc(c?`${c.subject} — ${c.predicate} → ${c.object}`:m.candidate_id)}<details><summary>来源证据</summary><pre>${esc(JSON.stringify(c?.evidence||[],null,2))}</pre></details></td><td>${esc(m.status)}</td><td class="wrap">${esc(m.rationale)}</td></tr>`;}).join('')}</tbody></table></div><details><summary>实体合并 / 拆分疑点与文献覆盖</summary><pre>${esc(JSON.stringify({identity_issues:r.identity_issues,coverage:r.document_coverage},null,2))}</pre></details>`:'';
@@ -209,7 +217,7 @@ on('#cancel-run', async () => {
     throw error;
   }
 });
-for(const [id,mode] of [['#run-auto','automatic'],['#run-llm','llm']])on(id,async()=>{const g=currentGraph('#audit-graph');if(!g)throw Error('请先导入图谱');await api(`/api/graphs/${g.id}/runs`,{mode});notice(mode==='llm'?'原文评审已排队，可切换页面；进度与结果会保存。':'本地约束检测已开始。');await refresh();});
+for(const [id,mode] of [['#run-auto','automatic'],['#run-llm','llm']])on(id,async()=>{const g=currentGraph('#audit-graph');if(!g)throw Error('请先导入图谱');await api(`/api/graphs/${g.id}/runs`,mode==='llm'?{mode,fresh:$('#run-fresh').checked}:{mode});notice(mode==='llm'?'原文评审已排队，可切换页面；进度与结果会保存。':'本地约束检测已开始。');await refresh();});
 on('#fork',async()=>{const g=currentGraph('#audit-graph');if(!g)throw Error('请先选择图谱');const old=(await api(`/api/graphs/${g.id}`)).graph;const scope=$('#fork-scope').value.trim()||old.policy.scope;if(!scope)throw Error('请填写抽取范围');const payload={graph:{nodes:old.nodes,claims:old.claims},documents:old.documents,policy:{...old.policy,scope},metadata:{...old.metadata,parent_snapshot:old.snapshot_hash}};if($('#fork-complete').checked)payload.documents.forEach(d=>d.parsing_status='complete');await api('/api/graphs',{name:g.name+' · 补充核验',payload});await refresh();notice('已创建补充核验快照；请对新快照重新评审。');});
 on('#export',async()=>{const g=currentGraph('#audit-graph');if(!g)throw Error('请先选择图谱');const v=await api(`/api/graphs/${g.id}/export`);const blob=new Blob([JSON.stringify(v,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`quality-${g.id}.json`;a.click();URL.revokeObjectURL(url);});
 async function renderSample(){

@@ -131,7 +131,7 @@ class Service:
             logging.getLogger(__name__).warning('gold-standard review failed')
             return dict(version=GOLD_EVAL_VERSION, status='failed', code='GOLD_REVIEW_FAILED')
 
-    def submit(self, gid, mode):
+    def submit(self, gid, mode, fresh=False):
         if mode not in {'automatic', 'llm'}:
             raise ValueError('mode 必须为 automatic 或 llm')
         if mode == 'llm' and not self.client_factory().enabled:
@@ -145,7 +145,9 @@ class Service:
                 self.store.update_run(rid, 'running')
                 graph = self.store.graph(gid)
                 client = self.client_factory() if mode == 'llm' else None
-                last_checkpoint = time.monotonic() - 5
+                last_checkpoint = last_progress = time.monotonic() - 5
+                checkpoint_interval = 5.0
+                prior_id, prior = (None, None) if fresh or client is None else self.store.unfinished_llm_report(gid, rid)
 
                 def stop_reason():
                     if self.store.run_cancel_requested(rid):
@@ -156,16 +158,25 @@ class Service:
                     client.cancel_check = stop_reason
 
                 def checkpoint(report):
-                    nonlocal last_checkpoint
+                    nonlocal last_checkpoint, last_progress, checkpoint_interval
                     now = time.monotonic()
-                    if now - last_checkpoint >= 5:
+                    if now - last_checkpoint >= checkpoint_interval:
+                        if report.get('reused'):
+                            report['resumed_from'] = prior_id
                         self.store.update_run(rid, 'running', report)
-                        last_checkpoint = now
+                        last_checkpoint = last_progress = time.monotonic()
+                        # A large report takes seconds to write: spend at most 1/20 of the time on it.
+                        checkpoint_interval = max(5.0, 20 * (last_checkpoint - now))
+                    elif now - last_progress >= 5:
+                        self.store.update_progress(rid, report)
+                        last_progress = now
 
                 trigger = 'llm_review' if mode == 'llm' else 'local_review'
                 result = evaluate(graph, client, checkpoint, max_chars=int(os.environ.get('QC_CONTEXT_CHARS', '48000')),
-                                  stop_reason=stop_reason,
+                                  stop_reason=stop_reason, prior=prior,
                                   gold_review=lambda report: self.gold_review(gid, graph, report, rid, trigger))
+                if result.get('reused'):
+                    result['resumed_from'] = prior_id
                 failure = result.get('failure_code')
                 self.store.update_run(rid, 'failed' if failure else 'completed', result, error=failure)
             except Exception:
@@ -354,7 +365,11 @@ def handler(service):
                 elif method == 'GET' and action == 'gold-evals' and len(pieces) == 4:
                     self.reply({'evals': service.store.list_gold_evals(graph_id=gid)})
                 elif method == 'POST' and action == 'runs':
-                    self.reply(service.submit(gid, self.body().get('mode', 'automatic')), 202)
+                    body = self.body()
+                    fresh = body.get('fresh', False)
+                    if not isinstance(fresh, bool):
+                        raise ValueError('fresh须为布尔值')
+                    self.reply(service.submit(gid, body.get('mode', 'automatic'), fresh), 202)
                 elif method == 'POST' and action == 'sample':
                     body = self.body()
                     self.reply(service.store.sample(gid, body.get('adaptive', True), body.get('new_round', False), body.get('name', '')))
